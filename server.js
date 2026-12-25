@@ -226,8 +226,8 @@ function handleRoomApi(action, body) {
     room.holeCardId = card.id;
     room.status = 'flip';
     room.roundIndex = 0;
-    room.flipsLeftInRound = ROUND_FLIPS[0];
-    room.bankerNote = '好友锁定了 #' + card.id + ' 号幸运盒，正在拆开 2 个盲盒~';
+    room.flipsLeftInRound = 7;
+    room.bankerNote = '好友锁定了 #' + card.id + ' 幸运盒，自由拆盒中（出题官可随时报价）';
     room.updatedAt = Date.now();
     return { ok: true, room };
   }
@@ -237,19 +237,25 @@ function handleRoomApi(action, body) {
     const card = room.cards.find((c) => c.id === body.cardId);
     if (!card || card.state !== 'hidden') return { ok: false, error: '无效盲盒' };
     card.state = 'revealed';
-    room.flipsLeftInRound = Math.max(0, room.flipsLeftInRound - 1);
-    if (room.flipsLeftInRound === 0) {
-      room.status = 'duo_banker_input';
-      room.bankerNote = '本轮拆盒完成！等待出题官在手机上发送心意报价…';
+    const hiddenLeft = room.cards.filter((c) => c.state === 'hidden').length;
+    room.flipsLeftInRound = Math.max(0, hiddenLeft - 1);
+    if (hiddenLeft <= 1) {
+      room.status = 'swap';
+      room.bankerNote = '拆出【' + card.item.label + '】，剩最后 2 盒（可换盒或随时报价）';
     } else {
-      room.bankerNote = '拆出了【' + card.item.label + '】，本轮还需拆 ' + room.flipsLeftInRound + ' 个';
+      room.bankerNote = '拆出【' + card.item.label + '】，场上剩 ' + (hiddenLeft + 1) + ' 盒';
     }
     room.updatedAt = Date.now();
     return { ok: true, room };
   }
 
   if (action === 'sendOffer') {
-    if (room.status !== 'duo_banker_input') return { ok: false, error: '当前不在报价阶段' };
+    if (room.status !== 'flip' && room.status !== 'swap' && room.status !== 'duo_banker_input') {
+      return { ok: false, error: '当前阶段暂不可报价' };
+    }
+    if (room.hostId && playerId !== room.hostId) {
+      return { ok: false, error: '只有出题官可以发起报价' };
+    }
     const offer = Math.max(0, Math.round(Number(body.offer) || 0));
     room.currentOffer = offer;
     room.offerHistory.push(offer);
@@ -272,9 +278,9 @@ function handleRoomApi(action, body) {
         room.bankerNote = '坚持梦想！进入终局两个盲盒【换不换】抉择！';
       } else {
         room.roundIndex += 1;
-        room.flipsLeftInRound = ROUND_FLIPS[Math.min(room.roundIndex, ROUND_FLIPS.length - 1)];
+        room.flipsLeftInRound = Math.max(0, hiddenLeft - 1);
         room.status = 'flip';
-        room.bankerNote = '继续拆盲盒！本轮再拆 ' + room.flipsLeftInRound + ' 个';
+        room.bankerNote = '拒绝了报价！继续拆盒（出题官可随时再报价）';
       }
     }
     room.updatedAt = Date.now();
