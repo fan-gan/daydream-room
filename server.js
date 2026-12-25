@@ -9,6 +9,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
@@ -56,15 +57,21 @@ const MIME = {
   '.svg': 'image/svg+xml'
 };
 
-function shuffle(arr) {
-  const copy = arr.slice();
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const tmp = copy[i];
-    copy[i] = copy[j];
-    copy[j] = tmp;
+function shuffle(arr, prevSignature) {
+  let result = arr.slice();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const copy = arr.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      const tmp = copy[i];
+      copy[i] = copy[j];
+      copy[j] = tmp;
+    }
+    result = copy;
+    const sig = copy.map((it) => it.label + '_' + it.value).join('|');
+    if (!prevSignature || sig !== prevSignature) break;
   }
-  return copy;
+  return result;
 }
 
 function sendJson(res, status, data) {
@@ -131,6 +138,8 @@ function handleRoomApi(action, body) {
       acceptedOffer: false,
       nextFlipAt: 0,
       holdReturnStatus: 'flip',
+      lastCardOrder: '',
+      messages: [],
       updatedAt: Date.now()
     };
     rooms.set(roomCode, room);
@@ -213,11 +222,14 @@ function handleRoomApi(action, body) {
       room.guestReady = !room.guestReady;
     }
     if (room.hostReady && room.guestReady) {
-      room.cards = shuffle(room.poolItems).map((it, idx) => ({ id: idx + 1, item: Object.assign({}, it), state: 'hidden' }));
+      const shuffled = shuffle(room.poolItems, room.lastCardOrder);
+      room.lastCardOrder = shuffled.map((it) => it.label + '_' + it.value).join('|');
+      room.cards = shuffled.map((it, idx) => ({ id: idx + 1, item: Object.assign({}, it), state: 'hidden' }));
       room.status = 'pick_hole';
       room.roundIndex = 0;
-      room.flipsLeftInRound = ROUND_FLIPS[0];
-      room.bankerNote = '双方达成一致！已盲洗发盒，请拆盒人挑 1 个幸运盒~';
+      room.flipsLeftInRound = 7;
+      room.nextFlipAt = 0;
+      room.bankerNote = '已真随机打乱 9 个盲盒！请拆盒人挑 1 个幸运盒~';
     } else {
       room.lastEditNote =
         (room.hostReady ? '出题官已同意，等拆盒人确认' : room.guestReady ? '拆盒人已同意，等出题官确认' : '商量中…');
@@ -407,6 +419,27 @@ function handleRoomApi(action, body) {
     room.bankerNote = room.lastEditNote;
     room.updatedAt = Date.now();
     return { ok: true, room: serializeRoom(room) };
+  }
+
+  // 局内双人实时文字沟通（支持协商、拆盒、报价全程聊天）
+  if (action === 'sendChat') {
+    const text = String(body.text || '').trim().slice(0, 40);
+    if (!text) return { ok: false, error: '消息不能为空' };
+    if (!Array.isArray(room.messages)) room.messages = [];
+    const msg = {
+      id: Date.now() + '_' + crypto.randomInt(1000, 9999),
+      senderId: playerId,
+      senderName: nickname,
+      role: room.hostId === playerId ? 'banker' : 'challenger',
+      text,
+      ts: Date.now()
+    };
+    room.messages.push(msg);
+    if (room.messages.length > 30) {
+      room.messages = room.messages.slice(-30);
+    }
+    room.updatedAt = Date.now();
+    return { ok: true, message: msg, room: serializeRoom(room) };
   }
 
   return { ok: false, error: '未知动作: ' + action };
