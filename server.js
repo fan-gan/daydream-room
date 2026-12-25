@@ -13,6 +13,13 @@ const os = require('os');
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
 const ROUND_FLIPS = [2, 2, 1, 1, 1];
+const FLIP_COOLDOWN_MS = 3000; // 每拆 1 盒给对方 3 秒观看与喊停报价的反应窗，防手快秒连点
+
+function serializeRoom(room) {
+  return Object.assign({}, room, {
+    cooldownMs: Math.max(0, (room.nextFlipAt || 0) - Date.now())
+  });
+}
 
 // 内存房间与排行榜存储（轻量体验服）
 const rooms = new Map();
@@ -122,10 +129,12 @@ function handleRoomApi(action, body) {
       bankerNote: '房间已建好！分享给好友，一起商量盲盒内容后开局~',
       swapped: false,
       acceptedOffer: false,
+      nextFlipAt: 0,
+      holdReturnStatus: 'flip',
       updatedAt: Date.now()
     };
     rooms.set(roomCode, room);
-    return { ok: true, role: 'banker', room };
+    return { ok: true, role: 'banker', room: serializeRoom(room) };
   }
 
   const code = String(body.roomCode || '').trim();
@@ -133,7 +142,7 @@ function handleRoomApi(action, body) {
   if (!room) return { ok: false, error: '未找到房间 ' + code + '（可能已过期或房间码输错）' };
 
   if (action === 'getRoom') {
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
   }
 
   if (action === 'joinRoom') {
@@ -153,7 +162,7 @@ function handleRoomApi(action, body) {
     return {
       ok: true,
       role: room.hostId === playerId ? 'banker' : 'challenger',
-      room
+      room: serializeRoom(room)
     };
   }
 
@@ -227,30 +236,80 @@ function handleRoomApi(action, body) {
     room.status = 'flip';
     room.roundIndex = 0;
     room.flipsLeftInRound = 7;
-    room.bankerNote = '好友锁定了 #' + card.id + ' 幸运盒，自由拆盒中（出题官可随时报价）';
+    room.nextFlipAt = 0;
+    room.bankerNote = '好友锁定了 #' + card.id + ' 幸运盒，自由拆盒中（随时可喊停报价）';
     room.updatedAt = Date.now();
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
   }
 
   if (action === 'flipCard') {
+    if (room.status === 'banker_thinking') {
+      return { ok: false, error: '出题官已喊停报价，请稍候…' };
+    }
     if (room.status !== 'flip') return { ok: false, error: '当前不在拆盒阶段' };
+    const now = Date.now();
+    if (room.nextFlipAt && now < room.nextFlipAt) {
+      const sec = Math.ceil((room.nextFlipAt - now) / 1000);
+      return { ok: false, error: '让对方看一眼结果，' + sec + ' 秒后可拆下一盒' };
+    }
     const card = room.cards.find((c) => c.id === body.cardId);
     if (!card || card.state !== 'hidden') return { ok: false, error: '无效盲盒' };
     card.state = 'revealed';
     const hiddenLeft = room.cards.filter((c) => c.state === 'hidden').length;
     room.flipsLeftInRound = Math.max(0, hiddenLeft - 1);
+    room.nextFlipAt = now + FLIP_COOLDOWN_MS;
     if (hiddenLeft <= 1) {
       room.status = 'swap';
-      room.bankerNote = '拆出【' + card.item.label + '】，剩最后 2 盒（可换盒或随时报价）';
+      room.bankerNote = '拆出【' + card.item.label + '】，剩最后 2 盒（可喊停最后报价）';
     } else {
       room.bankerNote = '拆出【' + card.item.label + '】，场上剩 ' + (hiddenLeft + 1) + ' 盒';
     }
+    room.updatedAt = now;
+    return { ok: true, room: serializeRoom(room) };
+  }
+
+  // 出题官一键喊停锁盘，进入报价输入态（对面立即暂停翻盒，杜绝抢翻）
+  if (action === 'holdOffer') {
+    if (room.hostId && playerId !== room.hostId) {
+      return { ok: false, error: '只有出题官可以喊停报价' };
+    }
+    if (room.status === 'banker_thinking') {
+      return { ok: true, room: serializeRoom(room) };
+    }
+    if (room.status !== 'flip' && room.status !== 'swap') {
+      return { ok: false, error: '当前阶段不可喊停报价' };
+    }
+    room.holdReturnStatus = room.status;
+    room.status = 'banker_thinking';
+    room.nextFlipAt = 0;
+    room.bankerNote = '✋ 出题官已喊停，正在酝酿心意报价…';
     room.updatedAt = Date.now();
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
+  }
+
+  // 出题官关闭报价窗口不报价，立即放行让对面继续拆盒
+  if (action === 'cancelOffer') {
+    if (room.hostId && playerId !== room.hostId) {
+      return { ok: false, error: '只有出题官可以取消报价' };
+    }
+    if (room.status !== 'banker_thinking') {
+      return { ok: true, room: serializeRoom(room) };
+    }
+    const hiddenLeft = room.cards.filter((c) => c.state === 'hidden').length;
+    room.status = room.holdReturnStatus === 'swap' || hiddenLeft <= 1 ? 'swap' : 'flip';
+    room.nextFlipAt = 0;
+    room.bankerNote = '出题官暂不报价，已放行请继续拆盒！';
+    room.updatedAt = Date.now();
+    return { ok: true, room: serializeRoom(room) };
   }
 
   if (action === 'sendOffer') {
-    if (room.status !== 'flip' && room.status !== 'swap' && room.status !== 'duo_banker_input') {
+    if (
+      room.status !== 'banker_thinking' &&
+      room.status !== 'flip' &&
+      room.status !== 'swap' &&
+      room.status !== 'duo_banker_input'
+    ) {
       return { ok: false, error: '当前阶段暂不可报价' };
     }
     if (room.hostId && playerId !== room.hostId) {
@@ -260,13 +319,15 @@ function handleRoomApi(action, body) {
     room.currentOffer = offer;
     room.offerHistory.push(offer);
     room.status = 'offer';
+    room.nextFlipAt = 0;
     room.bankerNote = body.note || '出题官愿用 ' + offer + room.unit + ' 换你的幸运盒，收不收？';
     room.updatedAt = Date.now();
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
   }
 
   if (action === 'decideOffer') {
     if (room.status !== 'offer') return { ok: false, error: '当前不在选择阶段' };
+    room.nextFlipAt = 0;
     if (body.accept) {
       room.acceptedOffer = true;
       room.status = 'result';
@@ -280,15 +341,23 @@ function handleRoomApi(action, body) {
         room.roundIndex += 1;
         room.flipsLeftInRound = Math.max(0, hiddenLeft - 1);
         room.status = 'flip';
-        room.bankerNote = '拒绝了报价！继续拆盒（出题官可随时再报价）';
+        room.bankerNote = '拒绝了报价！继续拆盒（出题官可随时喊停报价）';
       }
     }
     room.updatedAt = Date.now();
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
   }
 
   if (action === 'resolveSwap') {
+    if (room.status === 'banker_thinking') {
+      return { ok: false, error: '出题官正在报价中，请稍候…' };
+    }
     if (room.status !== 'swap') return { ok: false, error: '当前不在终局换盒阶段' };
+    const now = Date.now();
+    if (room.nextFlipAt && now < room.nextFlipAt) {
+      const sec = Math.ceil((room.nextFlipAt - now) / 1000);
+      return { ok: false, error: '给对方 ' + sec + ' 秒决定是否最后报价' };
+    }
     const lastHidden = room.cards.find((c) => c.state === 'hidden');
     const hole = room.cards.find((c) => c.id === room.holeCardId);
     if (body.shouldSwap && lastHidden && hole) {
@@ -301,9 +370,10 @@ function handleRoomApi(action, body) {
     room.swapped = !!body.shouldSwap;
     room.acceptedOffer = false;
     room.status = 'result';
+    room.nextFlipAt = 0;
     room.bankerNote = body.shouldSwap ? '好友果断换盒！终极揭晓！' : '好友坚守原幸运盒！终极揭晓！';
     room.updatedAt = Date.now();
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
   }
 
   // 同房间再来一局（支持一键互换出题官/拆盒人，无需重新建房输码！）
@@ -328,13 +398,15 @@ function handleRoomApi(action, body) {
     room.offerHistory = [];
     room.swapped = false;
     room.acceptedOffer = false;
+    room.nextFlipAt = 0;
+    room.holdReturnStatus = 'flip';
     room.lastEditedSlot = -1;
     room.lastEditNote = body.swapRoles
       ? '已互换身份开新局：' + room.hostName + '(出题官) vs ' + room.guestName + '(拆盒人)'
       : '同房间开新局！可微调盲盒或直接点同意开拆';
     room.bankerNote = room.lastEditNote;
     room.updatedAt = Date.now();
-    return { ok: true, room };
+    return { ok: true, room: serializeRoom(room) };
   }
 
   return { ok: false, error: '未知动作: ' + action };
