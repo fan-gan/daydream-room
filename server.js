@@ -306,6 +306,37 @@ function handleRoomApi(action, body) {
     return { ok: true, room };
   }
 
+  // 同房间再来一局（支持一键互换出题官/拆盒人，无需重新建房输码！）
+  if (action === 'rematch') {
+    if (!room.guestId) return { ok: false, error: '好友不在房间内，请重新邀请' };
+    if (body.swapRoles) {
+      const tmpId = room.hostId;
+      const tmpName = room.hostName;
+      room.hostId = room.guestId;
+      room.hostName = room.guestName;
+      room.guestId = tmpId;
+      room.guestName = tmpName;
+    }
+    room.status = 'negotiate';
+    room.hostReady = false;
+    room.guestReady = false;
+    room.cards = [];
+    room.holeCardId = null;
+    room.roundIndex = 0;
+    room.flipsLeftInRound = 7;
+    room.currentOffer = 0;
+    room.offerHistory = [];
+    room.swapped = false;
+    room.acceptedOffer = false;
+    room.lastEditedSlot = -1;
+    room.lastEditNote = body.swapRoles
+      ? '已互换身份开新局：' + room.hostName + '(出题官) vs ' + room.guestName + '(拆盒人)'
+      : '同房间开新局！可微调盲盒或直接点同意开拆';
+    room.bankerNote = room.lastEditNote;
+    room.updatedAt = Date.now();
+    return { ok: true, room };
+  }
+
   return { ok: false, error: '未知动作: ' + action };
 }
 
